@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "Deezer Live Lyrics Translator",
+  "version": "1.0.0",
+  "description": "Translates lyrics in real time on the Deezer web player using OpenRouter AI and displays them as subtitles.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "deezer-lyrics-translator@ricky.local",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://*.deezer.com/*",
+    "*://deezer.com/*",
+    "https://openrouter.ai/*"
+  ],
+  "background": {
+    "scripts": [
+      "scripts/background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.deezer.com/*",
+        "*://deezer.com/*"
+      ],
+      "js": [
+        "scripts/content.js"
+      ],
+      "css": [
+        "scripts/content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    },
+    "default_title": "Deezer Live Lyrics Translator"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  }
+}

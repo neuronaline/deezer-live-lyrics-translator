@@ -1,0 +1,23 @@
+# Configuration and secrets
+config.json
+.env
+.env.*
+
+# Operating System files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor / IDE directories
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Extension packages and archives
+*.zip
+*.xpi
+
+# Logs
+*.log

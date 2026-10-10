@@ -1,0 +1,8 @@
+{
+  "apiKey": "",
+  "model": "",
+  "targetLang": "",
+  "autoTranslate": false,
+  "customPrompt": "You are a professional music and song lyrics translator. Translate each line in the provided JSON array into {TARGET_LANG}, preserving rhythm, rhyme, and emotional context. Convey slang, metaphors, and the musical spirit. Leave blank lines empty. Return strictly a valid JSON string array with EXACTLY THE SAME NUMBER of elements as the input array: [\"line 1\", \"line 2\", ...]. Your output must contain nothing other than the JSON array, with no explanations, markdown, or notes."
+}
+
