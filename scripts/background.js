@@ -24,6 +24,7 @@ async function getSettings() {
       targetLang: (config.targetLang || '').trim(),
       autoTranslate: Boolean(config.autoTranslate),
       customPrompt: (config.customPrompt || '').trim(),
+      reasoningEffort: (config.reasoningEffort || 'none').trim().toLowerCase(),
       showSubtitles: true
     };
   } catch (err) {
@@ -62,79 +63,59 @@ function generateCacheKey(artist, title, targetLang) {
 }
 
 /**
- * Safely parses the model output into a JSON array
+ * Converts one translated line into subtitle text. Lines are either plain strings
+ * or { text, note } objects; a note is appended in parentheses.
  */
-function parseModelJsonOutput(rawText, expectedLength) {
-  if (!rawText) throw new Error('Received empty response from the model.');
-
-  let text = rawText.trim();
-
-  // Strip markdown code fences if present
-  if (text.startsWith('```')) {
-    text = text.replace(/^```[a-zA-Z]*\n?/, '').replace(/\n?```$/, '').trim();
-  }
-
-  // Find boundaries between the first '[' and last ']'
-  const firstBracket = text.indexOf('[');
-  const lastBracket = text.lastIndexOf(']');
-
-  if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
-    const jsonSubstring = text.substring(firstBracket, lastBracket + 1);
-    try {
-      const parsed = JSON.parse(jsonSubstring);
-      if (Array.isArray(parsed)) {
-        return normalizeArrayLength(parsed, expectedLength);
-      }
-    } catch (e) {
-      console.warn('[Deezer Translation] Substring JSON parse error:', e);
-    }
-  }
-
-  // Fallback 1: Direct JSON parse
-  try {
-    const parsed = JSON.parse(text);
-    if (Array.isArray(parsed)) {
-      return normalizeArrayLength(parsed, expectedLength);
-    }
-  } catch (err) {
-    // Fallback 2: Line by line cleanup
-    const lines = text
-      .split('\n')
-      .map(l => l.replace(/^[\s*"\-\d.)\]]+/, '').replace(/[",]$/, '').trim())
-      .filter(l => l.length > 0);
-
-    if (lines.length > 0) {
-      return normalizeArrayLength(lines, expectedLength);
-    }
-  }
-
-  throw new Error('AI response could not be converted to a valid array.');
+function formatLine(item) {
+  if (item === null || typeof item !== 'object') return String(item ?? '').trim();
+  const text = String(item.text ?? '').trim();
+  const note = String(item.note ?? '').trim()
+    .replace(/^\(([^()]*)\)\.?$/, '$1')
+    .replace(/(?<!\.)\.$/, '');
+  return text && note ? `${text} (${note})` : text;
 }
 
 /**
- * Normalizes array length to match the expected lyric lines count
+ * Parses the model output into exactly `expectedLength` subtitle lines.
+ * Accepts a JSON array, or an object holding one (normally under "lines").
+ * Anything else throws, so refusals and truncated replies are never shown or cached.
  */
-function normalizeArrayLength(arr, targetLength) {
-  const result = [...arr];
-  if (result.length < targetLength) {
-    while (result.length < targetLength) {
-      result.push('');
-    }
-  } else if (result.length > targetLength) {
-    return result.slice(0, targetLength);
+function parseModelOutput(rawText, expectedLength) {
+  let parsed;
+  try {
+    // Skip markdown fences or stray text around the JSON
+    const start = rawText.search(/[[{]/);
+    const end = rawText.lastIndexOf(rawText[start] === '{' ? '}' : ']');
+    parsed = JSON.parse(rawText.slice(start, end + 1));
+  } catch (_) {
+    throw new Error('The model returned an incomplete or invalid translation. Please try again.');
   }
-  return result.map(item => (typeof item === 'string' ? item : String(item || '')));
+
+  const lines = Array.isArray(parsed) ? parsed : parsed.lines ?? Object.values(parsed).find(Array.isArray);
+  if (!Array.isArray(lines)) throw new Error('The model returned no translated lines. Please try again.');
+
+  // Numbered lines are placed by number, so a skipped line does not shift the ones after it
+  const numbered = lines.every(line => Number.isInteger(line?.n));
+  const result = new Array(expectedLength).fill('');
+  lines.forEach((line, i) => {
+    const index = numbered ? line.n - 1 : i;
+    if (index >= 0 && index < expectedLength) result[index] = formatLine(line);
+  });
+
+  if (!result.some(Boolean)) throw new Error('The model returned no translated lines. Please try again.');
+  return result;
 }
 
 /**
  * OpenRouter API Call (OpenRouter v1 specification)
- * Starts with reasoning effort 'none' for maximum speed; falls back to 'minimal' if rejected.
+ * Starts with the configured reasoning effort; falls back to 'minimal', then to no reasoning parameter, if rejected.
  */
-async function fetchOpenRouterTranslation(lyrics, settings) {
+async function fetchOpenRouterTranslation(lyrics, settings, { artist, title }) {
   validateSettings(settings);
 
-  const { apiKey, model, targetLang, customPrompt } = settings;
+  const { apiKey, model, targetLang, customPrompt, reasoningEffort } = settings;
   const systemInstruction = customPrompt.replace(/{TARGET_LANG}/g, targetLang);
+  const numberedLyrics = lyrics.map((text, i) => ({ n: i + 1, text }));
 
   const basePayload = {
     model: model,
@@ -145,7 +126,7 @@ async function fetchOpenRouterTranslation(lyrics, settings) {
       },
       {
         role: 'user',
-        content: `Translate the following ${lyrics.length}-line lyrics array into ${targetLang}. Return strictly and only a JSON array string with the exact same length (${lyrics.length} elements):\n\n${JSON.stringify(lyrics)}`
+        content: `Song: ${JSON.stringify(title || 'Unknown')} by ${JSON.stringify(artist || 'Unknown')}\n\nTranslate this ${lyrics.length}-line lyrics array (n = line number) into ${targetLang}. Use the output format from the system instructions, with exactly ${lyrics.length} translated lines:\n\n${JSON.stringify(numberedLyrics)}`
       }
     ],
     temperature: 0.3
@@ -169,33 +150,16 @@ async function fetchOpenRouterTranslation(lyrics, settings) {
     });
   };
 
-  // Attempt 1: reasoning.effort = "none" (maximum speed, 0 reasoning latency)
-  let response = await makeRequest('none');
+  // Try the configured effort first; models that reject it get 'minimal', then no parameter at all
+  let response;
+  for (const effort of new Set([reasoningEffort, 'minimal', null])) {
+    response = await makeRequest(effort);
+    if (response.status !== 400) break;
 
-  // If the model does not support 'none', OpenRouter may return 400
-  if (!response.ok && response.status === 400) {
-    let errClone;
-    try {
-      errClone = await response.clone().json();
-    } catch (_) {}
-    const errMsg = (errClone?.error?.message || '').toLowerCase();
-
-    if (errMsg.includes('reasoning') || errMsg.includes('effort')) {
-      console.warn(`[Deezer Translation] Model '${model}' does not support reasoning.effort='none', retrying with 'minimal'...`);
-      // Attempt 2: reasoning.effort = "minimal" fallback
-      response = await makeRequest('minimal');
-
-      // If 'minimal' is also rejected, retry without reasoning parameter
-      if (!response.ok && response.status === 400) {
-        let errClone2;
-        try { errClone2 = await response.clone().json(); } catch (_) {}
-        const errMsg2 = (errClone2?.error?.message || '').toLowerCase();
-        if (errMsg2.includes('reasoning') || errMsg2.includes('effort')) {
-          console.warn(`[Deezer Translation] Model '${model}' does not support reasoning parameter, retrying without it...`);
-          response = await makeRequest(null);
-        }
-      }
-    }
+    // Search the whole body: provider errors keep the real reason in error.metadata, not error.message
+    const errorBody = await response.clone().text();
+    if (!/reasoning|effort/i.test(errorBody)) break;
+    console.warn(`[Deezer Translation] Model '${model}' rejected reasoning effort '${effort}'.`);
   }
 
   if (!response.ok) {
@@ -227,7 +191,20 @@ async function fetchOpenRouterTranslation(lyrics, settings) {
     throw new Error('Failed to receive a valid response from the OpenRouter model.');
   }
 
-  return parseModelJsonOutput(rawReply, lyrics.length);
+  return parseModelOutput(rawReply, lyrics.length);
+}
+
+/**
+ * Keeps the background script alive while a task runs. Firefox suspends it after
+ * 30 seconds without extension API calls, which would abort a slow translation.
+ */
+async function withKeepAlive(task) {
+  const timer = setInterval(() => browserAPI.runtime.getPlatformInfo(), 10000);
+  try {
+    return await task();
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 /**
@@ -263,7 +240,7 @@ async function handleTranslateSong(request) {
 
   // OpenRouter API call
   console.log(`[Deezer Translation] Sending OpenRouter request: ${artist} - ${title} (Model: ${settings.model})`);
-  const translations = await fetchOpenRouterTranslation(lyrics, settings);
+  const translations = await withKeepAlive(() => fetchOpenRouterTranslation(lyrics, settings, { artist, title }));
 
   // Save to cache
   try {

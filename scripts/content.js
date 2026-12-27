@@ -9,15 +9,14 @@ const browserAPI = typeof browser !== 'undefined' ? browser : chrome;
 const state = {
   currentArtist: '',
   currentTitle: '',
-  currentLyrics: [],
   currentTranslations: null,
   isTranslating: false,
   isCheckingCache: false,
   isCached: false,
   showSubtitles: true,
   autoTranslate: false,
-  lastTranslatedTrackKey: '',
-  lastCheckedCacheTrackKey: ''
+  autoTranslateTried: false,
+  trackChangedAt: 0
 };
 
 // DOM Element Selectors
@@ -44,7 +43,13 @@ function showToast(message, type = 'info', duration = 3000) {
 
   const iconText = type === 'loading' ? '⟳' : type === 'success' ? '✓' : type === 'error' ? '✕' : '♫';
   toast.className = `dzr-toast-visible is-${type}`;
-  toast.innerHTML = `<span class="dzr-toast-icon">${iconText}</span><span class="dzr-toast-msg">${message}</span>`;
+  const iconEl = document.createElement('span');
+  iconEl.className = 'dzr-toast-icon';
+  iconEl.textContent = iconText;
+  const msgEl = document.createElement('span');
+  msgEl.className = 'dzr-toast-msg';
+  msgEl.textContent = message;
+  toast.replaceChildren(iconEl, msgEl);
 
   if (toast._timer) clearTimeout(toast._timer);
   if (duration > 0) {
@@ -282,12 +287,7 @@ async function checkAndApplyCache(artist, title) {
   if (!artist || !title) return false;
   const trackKey = `${artist} - ${title}`;
 
-  if (state.lastCheckedCacheTrackKey === trackKey && state.currentTranslations) {
-    return true;
-  }
-
   state.isCheckingCache = true;
-  state.lastCheckedCacheTrackKey = trackKey;
 
   try {
     const res = await browserAPI.runtime.sendMessage({
@@ -306,7 +306,6 @@ async function checkAndApplyCache(artist, title) {
         state.currentTitle = title;
         state.currentTranslations = res.translations;
         state.isCached = true;
-        state.lastTranslatedTrackKey = trackKey;
 
         injectTranslations();
         console.log(`[Deezer Translation] Auto-loaded translation from cache for: ${trackKey}`);
@@ -344,19 +343,6 @@ async function triggerTranslation(forceRefresh = false) {
 
   const trackKey = `${artist} - ${title}`;
 
-  // If not a force refresh, check if we can fulfill immediately from cache
-  if (!forceRefresh) {
-    const loaded = await checkAndApplyCache(artist, title);
-    if (loaded && state.currentTranslations) {
-      injectTranslations();
-      showToast('Loaded translation from cache ✓', 'success', 2000);
-      return;
-    }
-  }
-
-  state.currentArtist = artist;
-  state.currentTitle = title;
-  state.currentLyrics = lyrics;
   state.isTranslating = true;
 
   showToast(`Translating ${trackKey}...`, 'loading', 0);
@@ -372,11 +358,17 @@ async function triggerTranslation(forceRefresh = false) {
 
     state.isTranslating = false;
 
+    // The song may have changed while waiting: the result must not be shown under
+    // the new one. A successful translation is already cached for the old song.
+    const current = getCurrentTrackInfo();
+    if (`${current.artist} - ${current.title}` !== trackKey) {
+      showToast('Track changed, translation skipped.', 'info', 2000);
+      return;
+    }
+
     if (response && response.success && Array.isArray(response.translations)) {
       state.currentTranslations = response.translations;
       state.isCached = Boolean(response.fromCache);
-      state.lastTranslatedTrackKey = trackKey;
-      state.lastCheckedCacheTrackKey = trackKey;
 
       injectTranslations();
 
@@ -396,38 +388,41 @@ async function triggerTranslation(forceRefresh = false) {
 }
 
 /**
- * Track song changes
+ * Track song changes, load cached translations and start auto-translation
  */
 async function checkTrackChange() {
   const { title, artist } = getCurrentTrackInfo();
   if (!title) return;
 
-  const trackKey = `${artist} - ${title}`;
-  if (trackKey !== `${state.currentArtist} - ${state.currentTitle}`) {
-    console.log(`[Deezer Translation] Track changed: ${trackKey}`);
+  if (artist !== state.currentArtist || title !== state.currentTitle) {
+    console.log(`[Deezer Translation] Track changed: ${artist} - ${title}`);
     state.currentArtist = artist;
     state.currentTitle = title;
     state.currentTranslations = null;
     state.isCached = false;
-    state.lastCheckedCacheTrackKey = '';
+    state.autoTranslateTried = false;
+    state.trackChangedAt = Date.now();
     clearTranslationsFromDOM();
-
-    // 1. Immediately check cache for this song
-    const loadedFromCache = await checkAndApplyCache(artist, title);
-
-    // 2. If not in cache and autoTranslate is enabled, trigger AI translation
-    if (!loadedFromCache && state.autoTranslate) {
-      setTimeout(() => {
-        const lyrics = scrapeLyricsFromDOM();
-        if (lyrics.length > 0) {
-          triggerTranslation(false);
-        }
-      }, 800);
-    }
-  } else if (!state.currentTranslations && !state.isCheckingCache && !state.isTranslating) {
-    // Same track, but translations not yet in memory (e.g. extension load / refresh)
-    await checkAndApplyCache(artist, title);
+  } else if (state.currentTranslations || state.isCheckingCache || state.isTranslating) {
+    return;
   }
+
+  const loadedFromCache = await checkAndApplyCache(artist, title);
+  if (!loadedFromCache) autoTranslate();
+}
+
+/**
+ * Auto-translate the current song, at most once: a failed attempt must not
+ * repeat a paid request on every DOM change.
+ */
+function autoTranslate() {
+  if (!state.autoTranslate || state.autoTranslateTried || state.isTranslating) return;
+  // Deezer may still show the previous song's lyrics right after a track change
+  if (Date.now() - state.trackChangedAt < 800) return;
+  if (scrapeLyricsFromDOM().length === 0) return;
+
+  state.autoTranslateTried = true;
+  triggerTranslation();
 }
 
 /**
@@ -441,30 +436,14 @@ function setupMutationObserver() {
     domObserverTimer = setTimeout(() => {
       domObserverTimer = null;
 
-      // 1. Check track change
+      // 1. Check track change (also loads the cache and auto-translates)
       checkTrackChange();
 
       // 2. If lyrics are open and translations exist, inject un-injected lines
       if (state.currentTranslations) {
-        const { mode, items } = getLyricsLineItems();
-        if (items.length > 0) {
-          const hasUnInjected = items.some(item => item.getAttribute('data-dzr-translated') !== 'true');
-          if (hasUnInjected) {
-            injectTranslations();
-          }
-        }
-      } else if (!state.isCheckingCache && !state.isTranslating) {
-        // Lyrics appeared on screen but no translations in memory yet: check cache!
-        const { title, artist } = getCurrentTrackInfo();
-        if (title && artist) {
-          checkAndApplyCache(artist, title).then(hasCache => {
-            if (!hasCache && state.autoTranslate) {
-              const lyrics = scrapeLyricsFromDOM();
-              if (lyrics.length > 0) {
-                triggerTranslation(false);
-              }
-            }
-          });
+        const { items } = getLyricsLineItems();
+        if (items.some(item => item.getAttribute('data-dzr-translated') !== 'true')) {
+          injectTranslations();
         }
       }
     }, 150);

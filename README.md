@@ -43,7 +43,8 @@ Open `config.json` in any text editor and fill in your details:
   "model": "google/gemini-2.5-flash",
   "targetLang": "Turkish",
   "autoTranslate": false,
-  "customPrompt": "You are a professional music and song lyrics translator. Translate each line in the provided JSON array into {TARGET_LANG}, preserving rhythm, rhyme, and emotional context. Convey slang, metaphors, and the musical spirit. Leave blank lines empty. Return strictly a valid JSON string array with EXACTLY THE SAME NUMBER of elements as the input array: [\"line 1\", \"line 2\", ...]. Your output must contain nothing other than the JSON array, with no explanations, markdown, or notes."
+  "reasoningEffort": "medium",
+  "customPrompt": "... keep the prompt from config.example.json, or write your own ..."
 }
 ```
 
@@ -74,8 +75,11 @@ Open `config.json` in any text editor and fill in your details:
 | `apiKey` | String | Your OpenRouter API key (`sk-or-v1-...`). |
 | `model` | String | Model identifier on OpenRouter (e.g. `google/gemini-2.5-flash`). |
 | `targetLang` | String | Language to translate into (e.g. `Turkish`, `Spanish`, `French`). |
-| `autoTranslate` | Boolean | If `true`, attempts translation automatically when lyrics open. |
+| `autoTranslate` | Boolean | If `true`, attempts translation automatically, once per song, when lyrics open. |
+| `reasoningEffort` | String | How much the model thinks before translating: `none`, `minimal`, `low`, `medium` or `high`. Higher values follow the context better but are slower and cost more. Defaults to `none` when omitted; unsupported values fall back automatically. |
 | `customPrompt` | String | System prompt passed to the model. Use `{TARGET_LANG}` as a placeholder for the target language. |
+
+The default prompt makes the model work out the meaning of each line in context before translating it, and adds short explanations in parentheses to lines that are hard to understand. The lyrics are sent as a numbered JSON array: `[{"n": 1, "text": "..."}]`. A custom prompt can return either a plain JSON array of strings, or `{"lines": [{"n": 1, "text": "...", "note": "..."}]}`, where `note` is optional and shown in parentheses.
 
 ---
 
